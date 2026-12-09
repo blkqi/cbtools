@@ -6,20 +6,23 @@ import threading
 import time
 import uuid
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from cbtools.activity import StageIssue, StageResult
+from cbtools.log import logger
 
 
 EVENT_LIMIT = 1000
 RECENT_JOB_LIMIT = 100
 JOB_LIMIT = 1500
 QUEUE_LIMIT = 500
+OUTPUT_FILE_LIMIT = 10000
 STAGES = ("repacking", "tagging", "renaming")
+FileSignature = tuple[int, int, int, int, int]
 
 
 class RuntimeConflict(ValueError):
@@ -36,6 +39,11 @@ class CursorReset(ValueError):
 
 def canonical(path: Path) -> str:
     return os.path.normcase(str(path.resolve()))
+
+
+def file_signature(path: Path) -> FileSignature:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 @dataclass
@@ -109,6 +117,7 @@ class ManagerRuntime:
         self._jobs: dict[str, Job] = {}
         self._queue: deque[str] = deque()
         self._paths: dict[str, str] = {}
+        self._processed_files: OrderedDict[str, FileSignature] = OrderedDict()
         self._active: Optional[str] = None
         self._sequence = 0
         self._completed = 0
@@ -146,6 +155,15 @@ class ManagerRuntime:
 
     def enqueue(self, path: Path, source: str = "watcher") -> str:
         return self.admit(path, source)[0]
+
+    def enqueue_watcher(self, path: Path, signature: Optional[FileSignature]) -> Optional[str]:
+        key, directory = canonical(path), canonical(path.parent)
+        with self._condition:
+            if self._active is not None and self._paths.get(directory) == self._active:
+                return None
+            if signature is not None and self._processed_files.get(key) == signature:
+                return None
+            return self.enqueue(path.parent, "watcher")
 
     def admit(self, path: Path, source: str = "watcher") -> tuple[str, bool]:
         path = Path(path).resolve()
@@ -311,7 +329,8 @@ class ManagerRuntime:
             return self._active is not None and self._paths.get(key) == self._active
 
     def finish(self, job_id: str, issue: Optional[StageIssue] = None,
-               diagnostic: str = "", *, interrupted: bool = False) -> None:
+               diagnostic: str = "", *, interrupted: bool = False,
+               processed_files: Optional[dict[str, FileSignature]] = None) -> None:
         with self._condition:
             job = self._jobs[job_id]
             if self._active != job_id:
@@ -341,6 +360,12 @@ class ManagerRuntime:
                             previous.resolved_by = job.id
                             self._emit("job.issue_resolved", "Issue resolved by a later successful attempt", previous,
                                        resolved_by=job.id)
+            if issue is None and not job.dry_run and processed_files:
+                for key, signature in processed_files.items():
+                    self._processed_files[key] = signature
+                    self._processed_files.move_to_end(key)
+                while len(self._processed_files) > OUTPUT_FILE_LIMIT:
+                    self._processed_files.popitem(last=False)
             for key in job.aliases:
                 if self._paths.get(key) == job.id:
                     del self._paths[key]
@@ -472,6 +497,7 @@ class ManagerRuntime:
 class JobReporter:
     def __init__(self, runtime: ManagerRuntime, job_id: str):
         self.runtime, self.job_id = runtime, job_id
+        self.processed_files: dict[str, FileSignature] = {}
 
     def identity(self, series_id: int, title: Optional[str] = None) -> None:
         self.runtime.identity(self.job_id, series_id, title)
@@ -481,3 +507,13 @@ class JobReporter:
 
     def moving(self, directories: Iterable[Path]) -> None:
         self.runtime.reserve_paths(self.job_id, directories)
+
+    def processed(self, files: Iterable[Path]) -> None:
+        for path in files:
+            try:
+                self.processed_files[canonical(path)] = file_signature(path)
+            except FileNotFoundError:
+                logger.debug("Not recording a processed file that was moved or removed: %s", path)
+            except OSError:
+                logger.warning("Could not fingerprint processed file %s; delayed watcher events may requeue it",
+                               path, exc_info=True)

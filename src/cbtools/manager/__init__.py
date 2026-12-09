@@ -18,7 +18,7 @@ from cbtools.core import ComicArchive, expand_paths
 from cbtools.exceptions import AnilistApiError, CbtoolsError, InvalidArgumentError
 from cbtools.manager.api import app
 from cbtools.manager.queue import manager_queue
-from cbtools.manager.runtime import JobReporter, ManagerRuntime, RuntimeCapacity, canonical
+from cbtools.manager.runtime import JobReporter, ManagerRuntime, RuntimeCapacity, canonical, file_signature
 from cbtools.manager.settings import SettingsStore, settings_store
 from cbtools.tag import _get_series_id, tag
 from cbtools.rename import rename
@@ -41,11 +41,19 @@ class LibraryHandler(PatternMatchingEventHandler):
         super().__init__(patterns=patterns, ignore_patterns=[], ignore_directories=True, case_sensitive=False)
 
     def _enqueue(self, path: Path):
-        path = path.resolve()
-        if not path.is_relative_to(self.library) or self.runtime.is_active(path):
+        directory = path.parent.resolve()
+        if not directory.is_relative_to(self.library) or self.runtime.is_active(directory):
             return
         try:
-            self.runtime.enqueue(path, "watcher")
+            signature = file_signature(path)
+        except FileNotFoundError:
+            logger.debug("Ignoring a watcher event for a file that no longer exists: %s", path)
+            return
+        except OSError:
+            logger.warning("Could not fingerprint %s; queuing without watcher suppression", path, exc_info=True)
+            signature = None
+        try:
+            self.runtime.enqueue_watcher(path, signature)
         except RuntimeCapacity:
             logger.exception("Watcher cannot admit work; review the manager queue/history capacity")
             self.runtime.set_health("admission", "capacity_reached")
@@ -64,12 +72,12 @@ class LibraryHandler(PatternMatchingEventHandler):
         if (path.suffix.lstrip(".").lower() in ComicArchive._allowed_file_exts
                 or path.name == self.settings["tag.series_id_filename"]):
             self.runtime.request_archive_count(path.parent)
-            self._enqueue(path.parent)
+            self._enqueue(path)
 
     def on_modified(self, event):
         path = Path(event.src_path)
         if path.name == self.settings["tag.series_id_filename"]:
-            self._enqueue(path.parent)
+            self._enqueue(path)
 
 
 def count_queued_archives(runtime: ManagerRuntime = manager_queue) -> None:
@@ -165,7 +173,7 @@ async def process_job(runtime: ManagerRuntime, settings: SettingsStore, job: dic
                 finished = True
                 logger.error("%s: %s", path, issue.message, extra={"job_id": job_id, "stage": stage})
                 return
-        runtime.finish(job_id)
+        runtime.finish(job_id, processed_files=reporter.processed_files)
         finished = True
         logger.info("Finished processing %s%s", path, " (test mode)" if dryrun else "",
                     extra={"job_id": job_id, "series_id": series_id})

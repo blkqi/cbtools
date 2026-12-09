@@ -15,15 +15,16 @@ from unittest.mock import AsyncMock, Mock, patch
 import requests
 from waitress import create_server
 from watchdog.observers import Observer
+from watchdog.events import FileCreatedEvent, FileModifiedEvent, FileMovedEvent
 
 from cbtools.activity import StageResult
 from cbtools.anilist.auth import AniListAuthError
 from cbtools.config import DEFAULT_CONFIG
 from cbtools.manager import LibraryHandler, count_queued_archives, process_job
-from cbtools.manager.api import create_app
+from cbtools.manager.api import create_app, scan_library
 from cbtools.manager.runtime import JobReporter, ManagerRuntime
 from cbtools.manager.settings import SettingsStore
-from cbtools.rename import rename
+from cbtools.rename import _rename_file, rename
 from cbtools.repack import repack
 from cbtools.tag import tag
 from cbtools.anilist.client import AniListAdapter
@@ -47,6 +48,29 @@ class ManagerIntegrationTests(unittest.TestCase):
         with patch("cbtools.manager.is_folder_write_inprogress", new=AsyncMock(return_value=False)):
             asyncio.run(process_job(self.runtime, self.store, job))
         return job_id
+
+    def run_renamed_fixture(self, name="Incoming", volumes=1):
+        source = self.library / name
+        source.mkdir()
+        for volume in range(1, volumes + 1):
+            (source / f"V{volume}.cbz").write_bytes(b"fixture")
+        values, _ = self.store.capture()
+        (source / values["tag.series_id_filename"]).write_text("123")
+
+        def archive(path):
+            result = Mock()
+            result.info.return_value = {
+                "Series": f"Renamed {name}", "Year": "2020", "Volume": path.stem[1:],
+            }
+            return result
+
+        with patch("cbtools.manager.repack", return_value=StageResult(unchanged=volumes)), patch(
+            "cbtools.manager.tag", return_value=StageResult(unchanged=volumes),
+        ), patch("cbtools.rename.ComicArchive", side_effect=archive):
+            job_id = self.run_job(source)
+        job = self.runtime.snapshot()["jobs"][job_id]
+        self.assertEqual(job["state"], "succeeded", job["error"])
+        return job_id, self.library / f"Renamed {name} (2020)"
 
     @contextmanager
     def counting_archives(self):
@@ -253,6 +277,92 @@ class ManagerIntegrationTests(unittest.TestCase):
         self.assertEqual(set(unchanged["results"]), {"repacking", "tagging", "renaming"})
         self.assertTrue(all(result["outcome"] == "unchanged" for result in unchanged["results"].values()))
         self.assertEqual(original_archives, {path.name: path.read_bytes() for path in output.glob("*.cbz")})
+
+    def test_delayed_rename_events_do_not_queue_processed_archives_or_sidecars(self):
+        self.values["tag.series_id_filename"] = ".series-id.txt"
+        self.store = SettingsStore(self.root / "config.json", self.values)
+        job_id, destination = self.run_renamed_fixture(volumes=12)
+        handler = LibraryHandler(self.runtime, self.store)
+        for output in destination.iterdir():
+            source = self.library / "Incoming" / output.name
+            handler.dispatch(FileCreatedEvent(str(output)))
+            handler.dispatch(FileMovedEvent(str(source), str(output)))
+            handler.dispatch(FileModifiedEvent(str(output)))
+        handler.dispatch(FileModifiedEvent(str(self.library / "Incoming" / ".series-id.txt")))
+        snapshot = self.runtime.snapshot()
+        self.assertEqual(snapshot["queue"], [])
+        self.assertEqual(list(snapshot["jobs"]), [job_id])
+        self.assertEqual(snapshot["completed"], 1)
+
+    def test_changed_outputs_and_explicit_rescans_still_queue_work(self):
+        for change in ("new_volume", "edited_id", "replaced_archive", "rescan"):
+            with self.subTest(change=change):
+                original, destination = self.run_renamed_fixture(change)
+                handler = LibraryHandler(self.runtime, self.store)
+                if change == "rescan":
+                    self.runtime.begin_scan()
+                    scan_library(self.runtime, self.library, [destination])
+                else:
+                    if change == "new_volume":
+                        changed = destination / "V2.cbz"
+                        changed.write_bytes(b"new volume")
+                        event = FileCreatedEvent(str(changed))
+                    elif change == "edited_id":
+                        changed = destination / ".anilist.txt"
+                        changed.write_text("456")
+                        event = FileModifiedEvent(str(changed))
+                    else:
+                        changed = next(destination.glob("*.cbz"))
+                        replacement = self.root / "replacement.cbz"
+                        shutil.copy2(changed, replacement)
+                        replacement.replace(changed)
+                        event = FileCreatedEvent(str(changed))
+                    handler.dispatch(event)
+                snapshot = self.runtime.snapshot()
+                self.assertEqual(len(snapshot["queue"]), 1)
+                queued = snapshot["jobs"][snapshot["queue"][0]]
+                self.assertNotEqual(queued["id"], original)
+                self.assertEqual(queued["path"], str(destination))
+                self.assertEqual(queued["source"], "rescan" if change == "rescan" else "watcher")
+                self.runtime.clear()
+
+    def test_new_file_at_a_moved_source_path_is_not_recorded_as_processed(self):
+        def move(src, dst):
+            _rename_file(src, dst)
+            if src.suffix == ".cbz":
+                src.write_bytes(b"a new arrival using the old filename")
+
+        with patch("cbtools.rename._rename_file", side_effect=move):
+            original, _ = self.run_renamed_fixture()
+        source = self.library / "Incoming"
+        LibraryHandler(self.runtime, self.store).dispatch(FileCreatedEvent(str(source / "V1.cbz")))
+        snapshot = self.runtime.snapshot()
+        self.assertEqual(len(snapshot["queue"]), 1)
+        queued = snapshot["jobs"][snapshot["queue"][0]]
+        self.assertNotEqual(queued["id"], original)
+        self.assertEqual(queued["path"], str(source))
+
+    def test_only_successful_real_processing_suppresses_unchanged_in_place_outputs(self):
+        for outcome in ("success", "failure", "dry_run"):
+            with self.subTest(outcome=outcome):
+                self.store.save({"manager.test_mode": outcome == "dry_run"}, self.store.read()["revision"])
+                title = f"Example {outcome}"
+                series = self.library / f"{title} (2020)"
+                series.mkdir()
+                archive = series / f"{title} V01.cbz"
+                archive.write_bytes(b"fixture")
+                (series / ".anilist.txt").write_text("123")
+                tagging = (StageResult(failed=1) if outcome == "failure" else StageResult(unchanged=1))
+                with patch("cbtools.manager.repack", return_value=StageResult(unchanged=1)), patch(
+                    "cbtools.manager.tag", return_value=tagging,
+                ), patch("cbtools.rename.ComicArchive") as comic:
+                    comic.return_value.info.return_value = {"Series": title, "Year": "2020", "Volume": "1"}
+                    self.run_job(series)
+                handler = LibraryHandler(self.runtime, self.store)
+                handler.dispatch(FileCreatedEvent(str(archive)))
+                handler.dispatch(FileModifiedEvent(str(series / ".anilist.txt")))
+                self.assertEqual(len(self.runtime.snapshot()["queue"]), 0 if outcome == "success" else 1)
+                self.runtime.clear()
 
     def test_watchdog_created_files_admit_one_correlated_job(self):
         observer = Observer()

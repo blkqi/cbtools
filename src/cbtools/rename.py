@@ -213,4 +213,8 @@ def rename(files, root=Path(''), dryrun=False, *, settings=None, reporter=None, 
             except OSError:
                 logger.warning(f'Failed to remove directory: {src}')
 
+    if reporter is not None:
+        processed = (set(paths) - {src for src, _ in pairs}) | {dst for _, dst in pairs}
+        processed.update({path.parent / settings['tag.series_id_filename'] for path in processed})
+        reporter.processed(processed)
     return result if reporter is not None else None

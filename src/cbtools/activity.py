@@ -12,6 +12,8 @@ class ActivityReporter(Protocol):
 
     def moving(self, directories: Iterable[Path]) -> None: ...
 
+    def processed(self, files: Iterable[Path]) -> None: ...
+
 
 @dataclass(frozen=True)
 class StageIssue:
