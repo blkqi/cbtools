@@ -13,6 +13,7 @@ from watchdog.observers import Observer
 from watchdog.events import PatternMatchingEventHandler, FileCreatedEvent, FileDeletedEvent, FileModifiedEvent, FileMovedEvent
 
 from cbtools.activity import StageIssue, StageResult
+from cbtools.anilist import AniList
 from cbtools.config import config
 from cbtools.core import ComicArchive, expand_paths
 from cbtools.exceptions import AnilistApiError, CbtoolsError, InvalidArgumentError
@@ -21,6 +22,7 @@ from cbtools.manager.queue import manager_queue
 from cbtools.manager.runtime import JobReporter, ManagerRuntime, RuntimeCapacity, canonical, file_signature
 from cbtools.manager.settings import SettingsStore, settings_store
 from cbtools.tag import _get_series_id, tag
+from cbtools.tag.anilist import AniListMetadata
 from cbtools.rename import rename
 from cbtools.repack import repack
 from cbtools.anilist.auth import AniListAuthError
@@ -115,7 +117,7 @@ def _failure(error: Exception, stage: str | None, settings: dict) -> StageIssue:
         return StageIssue("ANILIST_AUTH_ERROR", str(error), "Check AniList authentication in Settings, then rescan.")
     if isinstance(error, PermissionError):
         return StageIssue("PERMISSION_DENIED", str(error), "Check library permissions, then rescan the folder.")
-    if isinstance(error, InvalidArgumentError) and stage == "tagging":
+    if isinstance(error, InvalidArgumentError) and stage in ("identifying", "tagging"):
         return StageIssue("SERIES_ID_MISSING", str(error),
                           f'Add a valid AniList ID to {settings["tag.series_id_filename"]}, then rescan the folder.')
     if isinstance(error, (AnilistApiError, requests.RequestException)):
@@ -150,12 +152,19 @@ async def process_job(runtime: ManagerRuntime, settings: SettingsStore, job: dic
         runtime.set_archives(job_id, count, resources)
         reporter = JobReporter(runtime, job_id)
         series_id = _get_series_id(path, values)
-        if series_id:
-            reporter.identity(series_id)
+        stage = "identifying"
+        if not series_id:
+            raise InvalidArgumentError(
+                f'No valid series ID specified or found in {values["tag.series_id_filename"]}.'
+            )
+        reporter.identity(series_id)
+        client = AniList(reporter=reporter)
+        cinfo = AniListMetadata(client.search(series_id), settings=values, reporter=reporter).to_cinfo()
+        reporter.identity(series_id, cinfo.get("Series"))
         dryrun = values["manager.test_mode"]
         operations = (
             ("repacking", repack, {"remove_source": True, "use_webp": values["manager.force_webp"]}),
-            ("tagging", tag, {}),
+            ("tagging", tag, {"client": client}),
             ("renaming", rename, {"root": values["manager.library_path"], "enforce_root": True}),
         )
         for stage, operation, arguments in operations:

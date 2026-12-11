@@ -73,9 +73,9 @@ def _tag_comic(path, cinfo, dryrun=False, quiet=False):
     return True
 
 
-def tag(files, series_id=None, dryrun=False, *, settings=None, reporter=None):
+def tag(files, series_id=None, dryrun=False, *, settings=None, reporter=None, client=None):
     settings = config if settings is None else settings
-    client = AniList(reporter=reporter)
+    client = AniList(reporter=reporter) if client is None else client
     result = StageResult()
     for path in expand_paths(files):
         resolved_id = series_id or _get_series_id(path, settings)
