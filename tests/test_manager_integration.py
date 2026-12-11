@@ -49,6 +49,16 @@ class ManagerIntegrationTests(unittest.TestCase):
             asyncio.run(process_job(self.runtime, self.store, job))
         return job_id
 
+    @contextmanager
+    def mock_anilist(self, title="Example"):
+        client = Mock()
+        client.search.return_value = {"data": {"Media": {
+            "title": {"romaji": title}, "volumes": 1, "staff": {"edges": []},
+            "studios": {"edges": []}, "genres": [], "tags": [],
+        }}}
+        with patch("cbtools.manager.AniList", return_value=client):
+            yield client
+
     def run_renamed_fixture(self, name="Incoming", volumes=1):
         source = self.library / name
         source.mkdir()
@@ -64,7 +74,9 @@ class ManagerIntegrationTests(unittest.TestCase):
             }
             return result
 
-        with patch("cbtools.manager.repack", return_value=StageResult(unchanged=volumes)), patch(
+        with self.mock_anilist(f"Renamed {name}"), patch(
+            "cbtools.manager.repack", return_value=StageResult(unchanged=volumes),
+        ), patch(
             "cbtools.manager.tag", return_value=StageResult(unchanged=volumes),
         ), patch("cbtools.rename.ComicArchive", side_effect=archive):
             job_id = self.run_job(source)
@@ -97,7 +109,8 @@ class ManagerIntegrationTests(unittest.TestCase):
         series.mkdir()
         (series / "V1.cbr").write_bytes(b"fixture")
         (series / "V1.cbz").write_bytes(b"existing destination")
-        with patch("cbtools.manager.tag") as tagging:
+        (series / ".anilist.txt").write_text("123")
+        with self.mock_anilist(), patch("cbtools.manager.tag") as tagging:
             job_id = self.run_job(series)
         job = self.runtime.snapshot()["jobs"][job_id]
         self.assertEqual(job["state"], "failed")
@@ -109,7 +122,8 @@ class ManagerIntegrationTests(unittest.TestCase):
     def test_unexpected_error_releases_active_and_next_job_can_run(self):
         series = self.library / "Series"
         series.mkdir()
-        with patch("cbtools.manager.repack", side_effect=RuntimeError("unexpected failure")):
+        (series / ".anilist.txt").write_text("123")
+        with self.mock_anilist(), patch("cbtools.manager.repack", side_effect=RuntimeError("unexpected failure")):
             failed = self.run_job(series)
         self.assertEqual(self.runtime.snapshot()["jobs"][failed]["error"]["code"], "UNEXPECTED_ERROR")
         self.assertIsNone(self.runtime.snapshot()["active"])
@@ -120,9 +134,10 @@ class ManagerIntegrationTests(unittest.TestCase):
         series = self.library / "Series"
         series.mkdir()
         (series / "V1.cbz").write_bytes(b"fixture")
-        with patch("cbtools.manager.repack", return_value=StageResult()), patch(
-            "cbtools.manager.tag", side_effect=AniListAuthError("Could not read AniList credentials.", 503)
-        ):
+        (series / ".anilist.txt").write_text("123")
+        with patch("cbtools.manager.AniList", side_effect=AniListAuthError(
+            "Could not read AniList credentials.", 503,
+        )):
             job_id = self.run_job(series)
         error = self.runtime.snapshot()["jobs"][job_id]["error"]
         self.assertEqual(error["code"], "ANILIST_AUTH_ERROR")
@@ -132,7 +147,10 @@ class ManagerIntegrationTests(unittest.TestCase):
     def test_network_timeout_is_an_actionable_anilist_error(self):
         series = self.library / "Series"
         series.mkdir()
-        with patch("cbtools.manager.tag", side_effect=requests.Timeout("AniList request timed out")):
+        (series / ".anilist.txt").write_text("123")
+        client = Mock()
+        client.search.side_effect = requests.Timeout("AniList request timed out")
+        with patch("cbtools.manager.AniList", return_value=client):
             job_id = self.run_job(series)
         job = self.runtime.snapshot()["jobs"][job_id]
         self.assertEqual(job["state"], "failed")
@@ -165,6 +183,7 @@ class ManagerIntegrationTests(unittest.TestCase):
     def test_settings_saved_mid_job_apply_only_to_the_next_attempt(self):
         series = self.library / "Series"
         series.mkdir()
+        (series / ".anilist.txt").write_text("123")
         captured = []
 
         def repacking(_files, **kwargs):
@@ -176,10 +195,48 @@ class ManagerIntegrationTests(unittest.TestCase):
             captured.append(kwargs["dryrun"])
             return StageResult()
 
-        with patch("cbtools.manager.repack", side_effect=repacking), patch("cbtools.manager.tag", side_effect=operation), patch("cbtools.manager.rename", side_effect=operation):
+        with self.mock_anilist(), patch("cbtools.manager.repack", side_effect=repacking), patch(
+            "cbtools.manager.tag", side_effect=operation,
+        ), patch("cbtools.manager.rename", side_effect=operation):
             self.run_job(series)
         self.assertEqual(captured, [False, False, False])
         self.assertTrue(self.store.capture()[0]["manager.test_mode"])
+
+    def test_anilist_identity_is_resolved_before_repack_and_client_is_reused_for_tagging(self):
+        series = self.library / "Incoming"
+        series.mkdir()
+        (series / ".anilist.txt").write_text("123")
+
+        def repacking(files, **kwargs):
+            self.assertEqual(files, [series])
+            self.assertIn("remove_source", kwargs)
+            job_id = self.runtime.snapshot()["active"]
+            self.assertEqual(self.runtime.snapshot()["jobs"][job_id]["series_title"], "Resolved Example")
+            return StageResult()
+
+        with self.mock_anilist("Resolved Example") as client, patch(
+            "cbtools.manager.repack", side_effect=repacking,
+        ), patch("cbtools.manager.tag", return_value=StageResult()) as tagging, patch(
+            "cbtools.manager.rename", return_value=StageResult(),
+        ):
+            job_id = self.run_job(series)
+
+        job = self.runtime.snapshot()["jobs"][job_id]
+        self.assertEqual(job["state"], "succeeded", job["error"])
+        self.assertIs(tagging.call_args.kwargs["client"], client)
+        client.search.assert_called_once_with(123)
+
+    def test_missing_anilist_id_fails_before_repack(self):
+        series = self.library / "Incoming"
+        series.mkdir()
+
+        with patch("cbtools.manager.repack") as repacking:
+            job_id = self.run_job(series)
+
+        job = self.runtime.snapshot()["jobs"][job_id]
+        self.assertEqual(job["error"]["code"], "SERIES_ID_MISSING")
+        self.assertIn("Add a valid AniList ID", job["error"]["remedy"])
+        repacking.assert_not_called()
 
     def test_standalone_empty_commands_keep_their_success_return_contract(self):
         self.assertIsNone(repack([]))
@@ -353,7 +410,9 @@ class ManagerIntegrationTests(unittest.TestCase):
                 archive.write_bytes(b"fixture")
                 (series / ".anilist.txt").write_text("123")
                 tagging = (StageResult(failed=1) if outcome == "failure" else StageResult(unchanged=1))
-                with patch("cbtools.manager.repack", return_value=StageResult(unchanged=1)), patch(
+                with self.mock_anilist(title), patch(
+                    "cbtools.manager.repack", return_value=StageResult(unchanged=1),
+                ), patch(
                     "cbtools.manager.tag", return_value=tagging,
                 ), patch("cbtools.rename.ComicArchive") as comic:
                     comic.return_value.info.return_value = {"Series": title, "Year": "2020", "Volume": "1"}
