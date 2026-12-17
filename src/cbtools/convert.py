@@ -5,6 +5,7 @@ import subprocess
 import multiprocessing
 
 from pathlib import Path
+from PIL import Image as PILImage
 from cbtools import image
 from cbtools.log import logger
 from cbtools.core import ComicArchive, expand_paths
@@ -17,6 +18,7 @@ from cbtools.stitch import join_spreads as _join_spreads
 
 WAIFU2X_BIN = os.getenv('WAIFU2X_BIN', '/usr/bin/waifu2x-ncnn-vulkan')
 WAIFU2X_MODEL = os.getenv('WAIFU2X_MODEL', '/usr/share/waifu2x-ncnn-vulkan/models-upconv_7_anime_style_art_rgb')
+WAIFU2X_FALLBACK_TILE_SIZES = (200, 100)
 
 
 # TODO move create / extract functionality to core
@@ -62,7 +64,7 @@ def _output_filename(path, root=None):
     return ((root or path.parent) / (str(stem) + path.suffix))
 
 
-def _process_skips(src_path, dst_path):
+def _stage_upscale_inputs(src_path, input_path, dst_path):
     factor = config['image.upscale.factor']
     cutoff = config['image.upscale.cutoff']
     devdim = config['image.size']
@@ -84,16 +86,69 @@ def _process_skips(src_path, dst_path):
         elif (factor * imgdim[1]) > (cutoff * devdim[1]):
             logger.debug(f'skip: image dimension exceeds cutoff: "{path.name}"')
             path.rename(dst_path / path.name)
+        else:
+            path.rename(input_path / path.name)
 
 
 def _upscale_images(src_path, dst_path):
     logger.info('Upscaling image data')
 
-    _process_skips(src_path, dst_path)
+    with tempfile.TemporaryDirectory(dir=src_path.parent) as tmp_dir:
+        input_path = Path(tmp_dir)
+        _stage_upscale_inputs(src_path, input_path, dst_path)
 
-    if not any(path.name != COMICINFO_XML_NAME and path.is_file() and image.size(path)
-               for path in src_path.iterdir()):
+        if any(input_path.iterdir()):
+            _upscale_staged(input_path, dst_path)
+
+
+def _upscaled_path(path, dst_path):
+    return dst_path / f'{path.stem}.{config["image.upscale.format"]}'
+
+
+def _is_complete_image(path):
+    try:
+        with PILImage.open(path) as img:
+            img.load()
+        return True
+    except Exception:
+        return False
+
+
+def _upscale_staged(input_path, dst_path):
+    try:
+        _run_upscaler(input_path, dst_path)
         return
+    except SubprocessError as e:
+        logger.warning(f'{e}; retrying unfinished images individually')
+
+    for path in sorted(input_path.iterdir()):
+        out_path = _upscaled_path(path, dst_path)
+        if out_path.exists():
+            if _is_complete_image(out_path):
+                continue
+            out_path.unlink()
+        _upscale_single(path, out_path)
+
+
+def _upscale_single(path, out_path):
+    # waifu2x-ncnn-vulkan crashes on some exact image sizes depending on the tile size
+    tile_sizes = dict.fromkeys([config['image.upscale.tile_size'], *WAIFU2X_FALLBACK_TILE_SIZES])
+
+    for tile_size in tile_sizes:
+        try:
+            _run_upscaler(path, out_path, tile_size=tile_size)
+            return
+        except SubprocessError as e:
+            logger.warning(f'{e}: "{path.name}" (tile size {tile_size})')
+            out_path.unlink(missing_ok=True)
+
+    logger.warning(f'skip upscale: waifu2x failed: "{path.name}"')
+    path.rename(out_path.parent / path.name)
+
+
+def _run_upscaler(src_path, dst_path, tile_size=None):
+    if tile_size is None:
+        tile_size = config['image.upscale.tile_size']
 
     cmd = [WAIFU2X_BIN,
            '-m', WAIFU2X_MODEL,
@@ -103,7 +158,7 @@ def _upscale_images(src_path, dst_path):
            '-n', str(config['image.upscale.noise']),
            '-f', str(config['image.upscale.format']),
            '-g', str(config['image.upscale.gpu']),
-           '-t', str(config['image.upscale.tile_size']),
+           '-t', str(tile_size),
            '-j', str(config['image.upscale.thread_count'])]
 
     try:
