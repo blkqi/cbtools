@@ -8,7 +8,59 @@ from unittest.mock import patch
 from PIL import Image
 
 from cbtools.constants import COMICINFO_XML_NAME
-from cbtools.convert import _upscale_images
+from cbtools.convert import _upscale_images, convert
+
+
+class ConvertTests(unittest.TestCase):
+    def test_warns_and_skips_converted_inputs_but_continues_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skipped = root / 'first_custom.cbz'
+            pending = root / 'second_convert.cbz'
+            skipped.touch()
+            pending.touch()
+
+            with patch.dict('cbtools.convert.config', {'convert.suffix': 'custom'}), \
+                    patch('cbtools.convert.logger.warning') as warning, \
+                    patch('cbtools.convert._extract_all') as extract, \
+                    patch('cbtools.convert._upscale_images'), \
+                    patch('cbtools.convert._convert_images'), \
+                    patch('cbtools.convert._create_archive') as create:
+                convert([skipped, pending], root=None, delete_source=True)
+
+            warning.assert_called_once()
+            self.assertIn(skipped.name, warning.call_args.args[0])
+            self.assertIn('--force', warning.call_args.args[0])
+            self.assertTrue(skipped.exists())
+            extract.assert_called_once()
+            self.assertEqual(extract.call_args.args[0], pending)
+            create.assert_called_once()
+            self.assertEqual(create.call_args.args[0], root / 'second_convert_custom.cbz')
+            self.assertFalse(pending.exists())
+
+    def test_force_converts_suffixed_input_but_does_not_overwrite_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'comic_convert.cbz'
+            path.touch()
+            output = path.with_name('comic_convert_convert.cbz')
+
+            with patch.dict('cbtools.convert.config', {'convert.suffix': 'convert'}), \
+                    patch('cbtools.convert.logger.warning') as warning, \
+                    patch('cbtools.convert._extract_all') as extract, \
+                    patch('cbtools.convert._upscale_images'), \
+                    patch('cbtools.convert._convert_images'), \
+                    patch('cbtools.convert._create_archive') as create:
+                convert([path], root=None)
+                extract.assert_not_called()
+                convert([path], root=None, force=True)
+                output.touch()
+                self.assertEqual(convert([path], root=None, force=True), 1)
+
+            warning.assert_called_once()
+            extract.assert_called_once()
+            self.assertEqual(extract.call_args.args[0], path)
+            create.assert_called_once()
+            self.assertEqual(create.call_args.args[0], output)
 
 
 class UpscaleTests(unittest.TestCase):

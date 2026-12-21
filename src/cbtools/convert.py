@@ -60,8 +60,7 @@ def _create_archive(out_path, src_path, dst_path):
 
 
 def _output_filename(path, root=None):
-    stem = '_'.join((path.stem, config['convert.suffix']))
-    return ((root or path.parent) / (str(stem) + path.suffix))
+    return (root or path.parent) / f'{path.stem}_{config["convert.suffix"]}{path.suffix}'
 
 
 def _stage_upscale_inputs(src_path, input_path, dst_path):
@@ -179,8 +178,14 @@ def _convert_images(src_path, dst_path):
     pool.map(partial(image.convert, root=dst_path), paths)
 
 
-def convert(files, root, delete_source=False, join_spreads=False, spread_probability=None, model_name=None, **kwds):
+def convert(files, root, delete_source=False, join_spreads=False, spread_probability=None, model_name=None,
+            *, force=False, **kwds):
+    suffix = f'_{config["convert.suffix"]}'
     for cbx_path in expand_paths(files):
+        if not force and cbx_path.stem.endswith(suffix):
+            logger.warning(f'Skipping already-converted archive "{cbx_path}"; use --force to convert it again')
+            continue
+
         with tempfile.TemporaryDirectory() as tmp_dir:
 
             out_path = _output_filename(cbx_path, root=root)
